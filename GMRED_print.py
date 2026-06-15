@@ -1,0 +1,672 @@
+#!/usr/bin/env python
+# coding: utf-8
+import logging
+import time
+
+import numpy as np
+import pandas as pd 
+import torch
+import torch.optim as optim
+
+from torchvision.io import read_image
+from skimage.metrics import structural_similarity as ssim
+
+
+from param import *
+
+from drunet_architecture import UNetRes
+from dataset import CustomDataset
+from misc import Timer, create_folder
+from Transformations import AddNoise
+
+from matplotlib.patches import Rectangle
+from mpl_toolkits.axes_grid1.inset_locator import zoomed_inset_axes, mark_inset
+
+from torchvision.transforms.functional import gaussian_blur
+from motion_blur import apply_motion_blur
+
+import torch.nn as nn
+from torch.utils.data import DataLoader, random_split
+from torchvision import datasets, transforms
+import matplotlib.pyplot as plt
+from torch.optim.lr_scheduler import StepLR
+import torch.nn.parallel
+from datetime import date,datetime
+import os
+import random
+
+from pretrained_drunet import import_pretrained_drunet,DRUNet
+
+
+def pytorch_to_numpy(x):
+  return x.cpu().detach().numpy()
+
+
+
+def show_images(x_original,zoom=True,factor=1,psnr=-1000,ssim=-1000):
+    Size_x=x_original.size()
+
+    x=np.transpose(pytorch_to_numpy(x_original.view(nc,Size_x[-1],Size_x[-2])), (1, 2,0))
+    plt.imshow(x,vmin=0,vmax=1)
+    plt.xticks([])
+    plt.yticks([])
+    ax = plt.gca()
+    if zoom:
+        zoom_coords = (int(100/factor), int(150/factor), int(75/factor), int(125/factor))  # y1, y2, x1, x2
+        rect = Rectangle((zoom_coords[2], zoom_coords[0]),
+                    zoom_coords[3]-zoom_coords[2],
+                    zoom_coords[1]-zoom_coords[0],
+                    linewidth=1.5, edgecolor='red', facecolor='none')
+        ax.add_patch(rect)
+        # Add zoomed inset
+        axins = zoomed_inset_axes(ax, zoom=2, loc="upper left")
+        axins.imshow(x, cmap='gray',vmin=0,vmax=1)
+        axins.set_xlim(zoom_coords[2], zoom_coords[3])
+        axins.set_ylim(zoom_coords[1], zoom_coords[0])
+        axins.set_xticks([])
+        axins.set_yticks([])
+    if psnr>-1000 or ssim>-1000:
+        ax.text(0.99, 0.01, f"{round(float(psnr), 2):.{2}f}"+"/"+f"{round(float(ssim), 2):.{2}f}",color="white", fontsize=15, ha="right", va="bottom",transform=ax.transAxes,bbox=dict(facecolor="black", alpha=0.5, boxstyle="round,pad=0.3"))
+
+    
+
+
+
+def get_default_device():
+    """Pick GPU if available, else CPU"""
+    if torch.cuda.is_available():
+        return torch.device('cuda')
+    else:
+        return torch.device('cpu')
+
+cpu=torch.device('cpu')
+
+device = get_default_device()
+
+
+def to_device(data, device):
+    """Move tensor(s) to chosen device"""
+    if isinstance(data, (list,tuple)):
+        return [to_device(x, device) for x in data]
+    return data.to(device, non_blocking=True)
+
+class DeviceDataLoader():
+    """Wrap a dataloader to move data to a device"""
+    def __init__(self, dl, device):
+        self.dl = dl
+        self.device = device
+        
+    def __iter__(self):
+        """Yield a batch of data after moving it to device"""
+        for b in self.dl: 
+            yield to_device(b, self.device)
+
+    def __len__(self):
+        """Number of batches"""
+        return len(self.dl)
+
+
+def output_psnr_mse(img_orig, img_out):
+    mse = torch.mean((img_orig - img_out)**2)
+    psnr = 10 * torch.log10(1.0 / mse)
+    return pytorch_to_numpy(psnr)
+
+def ssim_compute(img_orig,img_out):
+    img_out_bis=img_out.detach().clone()
+    img_orig_bis=img_orig.detach().clone()
+    img_out_bis=np.transpose(pytorch_to_numpy(img_out_bis.view(nc,image_size,image_size)), (1, 2,0))
+    img_orig_bis=np.transpose(pytorch_to_numpy(img_orig_bis.view(nc,image_size,image_size)), (1, 2,0))
+    score, _ = ssim(img_orig_bis, img_out_bis, channel_axis=-1, full=True,data_range=1)
+    return score
+
+    
+
+def Denoising():
+    D = DRUNet()
+    D.load_state_dict(torch.load("DRUNET_CelebA/Modele_CelebA/pret_drunet.pth", map_location=device))
+    D = D.to(device)
+    sigma=0.18
+    def Denoiser(x):
+        return D(x,sigma)
+    return Denoiser
+
+
+
+def projection_define(fichier):
+    if fichier=="pret_drunet.pth":
+        projection_init=Denoising()
+    else:
+        projection_init=torch.jit.load(Modeles_file+fichier+".pt")
+        projection_init.eval()
+
+    return projection_init
+
+
+
+
+#=======================================================================
+#============================= PGD =====================================
+#=======================================================================
+
+# The PGD takes xstar the original image
+# y the observation
+#projection, the class of the projection (ie the autoencoder)
+#and outputs the recovered image and the associated convergence iteration
+
+# def pnp_pgm_adaptatif(mult_A,x_hat, y, D):
+#     print("go")
+#     nb_iter=150
+#     x_best = y
+#     l2_loss_best = 10000.0
+#     mu = 1
+#     gamma=1/2
+#     mu=mu/0.5
+#     x_init=torch.rand((1,nc,image_size, image_size),device=device)
+#     x_init=x_init-x_init.mean()+x_hat.mean()
+#     x=x_init
+#     data_best=[]
+#     l2_loss_Fx0=torch.linalg.norm(mult_A(x_init)-y)**2
+
+#     delta=1000
+#     epsilon=1e-6
+#     k=0
+#     data=[]
+#     while k<nb_iter and delta>epsilon:
+        
+
+#         x_best_iter=x_init
+#         l2_best_iter = 1000.0
+
+#         with torch.no_grad():
+#             z = x - mu * mult_A.t(mult_A(x)-y)
+#             x_k=D(z)
+        
+#         Axk=mult_A(x)-y
+#         Axk1=mult_A(x_k)-y
+
+#         l2_loss_F=torch.linalg.norm(Axk)**2-torch.linalg.norm(Axk1)**2
+#         l2_loss=torch.linalg.norm(x-x_k)**2
+#             # metrics
+#         if l2_loss_F<(mu*gamma)*l2_loss:
+#             delta=l2_loss_F/l2_loss_Fx0
+#             k=k+1
+#             x=x_k
+#             data.append((torch.linalg.norm(Axk1)**2).item())
+            
+#         else:
+#             mu=mu*0.5
+            
+    
+  
+#     return x, k_max,data
+
+        
+
+def pnp_pgm(mult_A,x_hat, y, D):
+    
+    nb_iter=150
+    x_best = y
+    l2_loss_best = 10000.0
+    best_mu = 1
+    # x_init=x_init_inverse(y).view((1,nc,image_size, image_size))
+    # x_init=y.view((1,nc,image_size, image_size))
+    x_init=torch.rand((1,nc,image_size, image_size),device=device)
+    norme_ref=torch.linalg.norm(x_hat).item()
+
+
+
+    data_best=[]
+
+    for _ in range(ite_greed):
+        curr_mu = best_mu
+        for cst_1 in [0.8, 0.9, 1.0, 1.1, 1.25]:
+            data=[]
+            mu = cst_1 * curr_mu
+            x = x_init
+            x_best_iter=x_init
+            l2_best_iter = 100000.0
+
+            for idx in range(nb_iter):
+                with torch.no_grad():
+                    z=x
+                    Az=mult_A(z)
+                    z = z - mu * mult_A.t(Az-y)
+                    x=D(z)
+
+                     
+                    # Az=mult_A(x)
+                    # metrics
+                    l2_loss = torch.linalg.norm(x-x_hat)/norme_ref
+
+                data.append(x)
+
+                if l2_loss < l2_best_iter:
+                    l2_best_iter = l2_loss
+                    x_best_iter=x
+                    mu_best_iter=mu
+           
+            if l2_best_iter < l2_loss_best:
+                x_best = x_best_iter
+                l2_loss_best = l2_best_iter
+                best_mu = mu_best_iter
+                data_best=data 
+
+    PSNR_best=np.array([output_psnr_mse(data_best[i],x_hat).item() for i in range(len(data_best))])
+
+
+
+    return x_best, k_max,PSNR_best
+
+
+
+
+
+
+
+def GM_RED(mult_A,x_hat,y,D,SNORE=False):
+   
+    nb_iter=150
+    x_best = y
+    l2_loss_best = 10000.0
+    best_mu = 1
+    best_lambda=0.5
+    #x_init=x_init_inverse(y).view((1,nc,image_size, image_size))
+
+    x_init=torch.rand((1,nc,image_size, image_size),device=device)
+    norme_ref=torch.linalg.norm(x_hat).item()
+    #x_init=x_init-x_init.mean()+x_hat.mean()
+    data_best=[]
+    nombre_iterations=0
+    start=time.time()
+
+    for _ in range(ite_greed):
+        curr_mu = best_mu
+        curr_lambda=best_lambda
+        for cst_1 in [0.8, 0.9, 1.0, 1.1, 1.25]:
+            nombre_iterations+=1
+            for cst_2 in [0.8, 0.9, 1.0, 1.1, 1.25]:
+
+                iteration=[]   
+
+                data=[]
+                mu = cst_1 * curr_mu
+                lam=cst_2*curr_lambda
+                x = x_init
+                iteration=[]
+                iteration.append(x)
+                Az=mult_A(x)
+                x_best_iter=x_init
+                l2_best_iter = 100000.0
+                for idx in range(nb_iter):
+                    with torch.no_grad():
+                        if SNORE:
+                            x_tilde=x+0.02*torch.randn_like(x,device=device)
+                        else: 
+                            x_tilde=x
+                        denoising=(x-D(x_tilde))
+                        data_fidelity=mult_A.t(Az - y)
+                        x = x - mu *data_fidelity -lam*denoising
+
+                        Az=mult_A(x)
+                        # metrics
+                        l2_loss = torch.linalg.norm(x-x_hat)/norme_ref
+                        iteration.append(x)
+
+                    data.append(l2_loss.item())
+    
+                    if l2_loss < l2_best_iter:
+                        l2_best_iter = l2_loss
+                        x_best_iter=x
+                        data_fidelity_b,denoising_b=data_fidelity,denoising
+
+
+                if l2_best_iter < l2_loss_best:
+                    x_best = x_best_iter
+                    l2_loss_best = l2_best_iter
+                    iteration_best=iteration
+                    best_mu = mu
+                    best_lambda=lam
+                    data_best=data
+                    best_df,best_denoising=data_fidelity_b,denoising_b
+
+    end_time=time.time()
+    temps_iteration=(end_time-start)/nombre_iterations
+
+        
+    PSNR_best=[output_psnr_mse(iteration_best[i],x_hat).item() for i in range(len(iteration_best))]
+
+
+    return x_best, temps_iteration,PSNR_best
+
+
+
+
+
+def x_init_inverse(img: torch.Tensor) -> torch.Tensor:
+    """
+    Fill missing (zero) pixels in an image tensor with the nearest non-zero pixel.
+    
+    Args:
+        img (torch.Tensor): Image tensor of shape (C, H, W) or (H, W).
+                            Missing pixels must be exactly 0.
+    Returns:
+        torch.Tensor: Image with missing pixels filled.
+    """
+    # Ensure 3D (C, H, W)
+    if img.dim() == 2:
+        img = img.unsqueeze(0)  # add channel dim
+
+    C, H, W = img.shape
+
+    # Create a mask: 1 where valid, 0 where missing
+    mask = (img != 0).float()
+
+    # If everything is missing -> return original
+    if mask.sum() == 0:
+        return img
+
+    # Grid of pixel coordinates
+    yy, xx = torch.meshgrid(torch.arange(H), torch.arange(W), indexing="ij")
+    coords = torch.stack([yy, xx], dim=-1).float().to(img.device)  # (H, W, 2)
+
+    # Coordinates of known pixels
+    known_coords = coords[mask[0] > 0]  # (N, 2)
+    known_values = img[:, mask[0] > 0].T  # (N, C)
+
+    # Flatten query coords
+    query_coords = coords.view(-1, 2)  # (H*W, 2)
+
+    # Compute squared distance to each known pixel
+    dists = torch.cdist(query_coords, known_coords)  # (H*W, N)
+
+    # Get nearest neighbor index
+    nn_idx = dists.argmin(dim=1)  # (H*W,)
+
+    # Assign nearest neighbor value
+    filled_flat = known_values[nn_idx]  # (H*W, C)
+
+    # Reshape back
+    filled = filled_flat.T.view(C, H, W)
+
+    
+
+    return filled
+
+
+
+
+#=======================================================================
+#============================= DATASETS ================================
+#=======================================================================
+
+
+
+transform = transforms.Compose([
+    gaussian_noise
+])
+#=========== Generation of the dataset structure ============
+
+test_dataset = CustomDataset(dataset_size=test_size, root_dir="data/CelebA",train=False,
+                                                transform=transform)
+
+
+
+test_loader = torch.utils.data.DataLoader(test_dataset, batch_size=batch_size_test,
+                                                                shuffle=False, pin_memory=True,
+                                                                num_workers=test_loader_workers)
+
+
+test_loader = DeviceDataLoader(test_loader, device)
+
+
+
+
+#====== Test set we consider for our experiments ======
+iterative=iter(test_loader)
+_,inputs=next(iterative)
+
+
+
+#=======================================================================
+#============================= Linear operator definition ==============
+#=======================================================================
+
+
+#========== Missing pixels inpainting ================
+possible_indices = np.array([(i, j) for i in range(0, image_size) for j in range(0, image_size)])
+
+class Mult_A(torch.nn.Module):
+
+    def __init__(self, ratio, image_size):
+        super().__init__()
+        n, m = image_size, image_size
+        num_samples = int(ratio * (n) * (m))
+        selected_indices = possible_indices[np.random.choice(len(possible_indices), num_samples, replace=False)]
+        random_indexes = set(map(tuple, selected_indices))
+        # A = torch.ones((1, 1, n, m), dtype=torch.float32,device=device)
+        # for x, y in random_indexes:
+        #     A[:, :, x, y] *= 0.0
+        # self.A = torch.nn.Parameter(A)
+        A = torch.ones((nc,n, m),device=device)
+        for i, j in random_indexes:
+            A[:,i, j] *= 0.0
+        self.A = A
+
+
+    def forward(self, x):
+        out = self.A * x
+        return out
+
+    def t(self, x):
+        return self.forward(x)
+
+#=========== Super resolution  =====================
+#blur=0.7
+class Mult_A_sup_res(torch.nn.Module):
+
+    def __init__(self, factor, blur,image_size):
+        super().__init__()
+        self.n, self.m = image_size, image_size
+        self.factor=factor
+        self.blur=blur
+
+    def forward(self, x_torch):
+        s=self.blur
+        x_i = torch.arange(self.n,device=device)
+        ind = (x_i>self.n/2)
+        x_i[ind] = x_i[ind]-self.n
+        y_i = torch.arange(self.n,device=device)
+        ind = (y_i>self.n/2)
+        y_i[ind] = y_i[ind]-self.n
+        X,Y = torch.meshgrid(x_i,y_i)
+        
+        gs = torch.exp(-(X**2+Y**2)/(2*s**2))
+        gs = gs/torch.sum(gs)
+        fgs = torch.fft.fft2(gs)
+        out_channels=[]
+        x_torch=x_torch.view((nc,image_size,image_size))
+        for c in range(nc):
+            x=x_torch[c:(c+1)]
+            fx=torch.fft.fft2(x)
+            ffx=torch.fft.ifft2(fgs*fx).real 
+            out_channels.append(ffx[:,::self.factor,::self.factor])
+        out=torch.stack(out_channels, dim=1)
+        return out[0]
+
+
+
+    def t(self, x_torch):
+
+        x_i = torch.arange(self.n,device=device)
+        ind = (x_i>self.n/2)
+        x_i[ind] = x_i[ind]-self.n
+
+        y_i = torch.arange(self.n,device=device)
+        ind = (y_i>self.n/2)
+        y_i[ind] = y_i[ind]-self.n
+
+        X,Y = torch.meshgrid(x_i,y_i)
+        s=self.blur
+        
+        gs = torch.exp(-(X**2+Y**2)/(2*s**2))
+        gs = gs/torch.sum(gs)
+        fgs = torch.fft.fft2(gs)
+
+        res_full=[]
+
+        # print("GOTO",x_torch.size())
+        for c in range(nc):
+            x=x_torch[c:(c+1)]
+            res=torch.zeros((1,self.n,self.m),device=device)
+            res[:,::self.factor,::self.factor]=x
+            res=torch.fft.fft2(res)
+            res=torch.fft.ifft2(res*fgs).real  
+            res_full.append(res)
+
+        out=torch.stack(res_full,dim=1)
+            
+        
+        return out[0]
+
+#=========== Gaussian Blur  =====================
+
+class Mult_A_Gb(torch.nn.Module):
+
+    def __init__(self, kernel_size=25, sgma=3.0):
+        super().__init__()
+        self.kernel_size = (kernel_size, kernel_size)
+        self.sigma = sgma
+
+    def forward(self, x):
+        with torch.no_grad():
+            #out = apply_motion_blur(x,size=21,angle=45)
+            out = gaussian_blur(x, kernel_size=self.kernel_size, sigma=self.sigma)
+        return out
+
+    def t(self, x):
+        return self.forward(x)
+
+    def forward_numpy(self, x):
+        u = torch.tensor(x, dtype=torch.float32).unsqueeze(0).unsqueeze(0)
+        out = self.forward(u).detach().squeeze(0).squeeze(0).numpy()
+        return out
+
+
+
+#=======================================================================
+#========================= Printing result =============================
+#=======================================================================
+
+
+#param=[["GMRED","0_1",False]]
+param=[["SOR","0.1_1",False],["GMRED","0_1",False]]
+#param=[["SOR","0.1_1",True]]
+#param=[["SOR","0.1_1",True],["PGD","0_1_500",True]]
+#param=[["SOR","0.1_1",True],["GMRED","0_1_500",False]]
+#param=[["PGD","pret_drunet.pth",True]]
+PSNR_vitesse=[]
+labels=[]
+temps_per_iter=[]
+
+
+
+
+indx=[0]
+sample_size=len(indx)
+i=0
+moyenne=[]
+show_images(inputs[indx[i]])
+plt.xticks([])
+plt.yticks([])
+plt.savefig('DRUNET_CelebA/Results/'+Inverse_problem+'/Original.png')
+plt.close()
+
+
+if Inverse_problem=="SUPRES":
+    mult_A=Mult_A_sup_res(factor,blur,image_size)
+    inputs_noisy=torch.stack([gaussian_noise(mult_A(inputs[i]))for i in range(len(inputs))])
+    method_param=factor
+    psnr=-2000
+    ssim=-2000
+
+elif Inverse_problem=="GBlur":
+    mult_A=Mult_A_Gb(sgma=3.0)
+    inputs_noisy=torch.stack([gaussian_noise(mult_A(inputs[i]))for i in range(len(inputs))])
+    method_param=sgma
+    psnr=output_psnr_mse(inputs_noisy[0],inputs[0])
+    ssim_value= ssim_compute(inputs_noisy[0], inputs[0])
+    factor=1
+
+else:
+    mult_A=Mult_A(ratio,image_size)
+    inputs_noisy=torch.stack([gaussian_noise(mult_A(inputs[i]))for i in range(len(inputs))])
+    method_param=ratio
+    psnr=output_psnr_mse(inputs_noisy[0],inputs[0])
+   
+    ssim_value= ssim_compute(inputs_noisy[0], inputs[0])
+
+    
+    factor=1
+
+
+
+
+show_images(inputs_noisy[indx[i]],True,factor=factor,psnr=psnr,ssim=ssim_value)
+plt.xticks([])
+plt.yticks([])
+plt.savefig('DRUNET_CelebA/Results/'+Inverse_problem+'/Noisy_'+str(method_param)+'_'+str(sigma)+'.png')
+plt.close()
+
+
+
+for P in param:
+    method,fichier,SNORE=P
+    projection=projection_define(fichier)
+    for _ in range(1):
+        
+        if method=="PGD" or method=="SOR":
+            x_min,temps,data=pnp_pgm(mult_A,inputs[indx[i]],inputs_noisy[indx[i]],projection)
+        else:
+            x_min,temps,data=GM_RED(mult_A,inputs[indx[i]],inputs_noisy[indx[i]],projection,SNORE)
+        
+        # moyenne.append(output_psnr_mse(x_min,inputs[indx]))
+
+    # moyenne=np.array(moyenne)
+    # print("erreur",np.mean(moyenne),np.std(moyenne))
+    PSNR_vitesse.append(np.array(data))
+    labels.append(method)
+    temps_per_iter.append([temps*i for i in range(len(data))])
+
+    ssim_value= ssim_compute(x_min[0], inputs[0])
+
+
+    show_images(x_min[0],psnr=output_psnr_mse(x_min,inputs[indx]),ssim=ssim_value)
+    plt.xticks([])
+    plt.yticks([])
+    plt.savefig('DRUNET_CelebA/Results/'+Inverse_problem+'/'+method+'_'+str(method_param)+'_'+str(sigma)+'.png',bbox_inches='tight')
+    plt.close()
+
+
+
+ 
+
+
+# for i in range(len(PSNR_vitesse)):
+#     plt.plot(temps_per_iter[i],PSNR_vitesse[i],label=labels[i])
+
+# plt.legend()
+# plt.savefig('DRUNET_CelebA/losses/'+Inverse_problem+'/PSNR_time_'+str(method_param)+'_'+str(sigma)+'.png')
+# plt.close()
+
+for i in range(len(PSNR_vitesse)):
+    plt.plot(PSNR_vitesse[i],label=labels[i])
+
+plt.legend()
+plt.savefig('DRUNET_CelebA/losses/'+Inverse_problem+'/PSNR_iterations_'+str(method_param)+'_'+str(sigma)+'.png',bbox_inches='tight')
+plt.close()
+
+
+
+
+
+
